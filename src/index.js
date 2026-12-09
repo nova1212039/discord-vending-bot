@@ -5,13 +5,6 @@ export default {
     if (request.method !== 'POST') {
       const url = new URL(request.url);
       if (url.pathname === '/register') {
-        const appRes = await fetch('https://discord.com/api/v10/oauth2/applications/@me', {
-          headers: { Authorization: `Bot ${env.DISCORD_TOKEN}` },
-        });
-        const appData = await appRes.json();
-        if (!appData.id) {
-          return new Response('Token Error: ' + JSON.stringify(appData), { status: 400 });
-        }
         const commands = [
           {
             name: 'add',
@@ -26,19 +19,35 @@ export default {
             name: 'panel',
             description: '自販機パネルを設置します',
           },
-        ];
-        const regRes = await fetch(`https://discord.com/api/v10/applications/${appData.id}/commands`, {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bot ${env.DISCORD_TOKEN}`,
-            'Content-Type': 'application/json',
+          {
+            name: 'delete',
+            description: '登録済みの商品を削除します',
+            options: [
+              { name: 'title', description: '削除したい商品名（完全一致）', type: 3, required: true },
+            ],
           },
-          body: JSON.stringify(commands),
-        });
-        const regData = await regRes.json();
-        return new Response('Registered: ' + JSON.stringify(regData), { status: 200 });
+        ];
+
+        const res = await fetch(
+          `https://discord.com/api/v10/applications/${env.DISCORD_APPLICATION_ID}/commands`,
+          {
+            method: 'PUT',
+            headers: {
+              Authorization: `Bot ${env.DISCORD_TOKEN}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(commands),
+          }
+        );
+
+        if (res.ok) {
+          return new Response('Commands registered successfully!', { status: 200 });
+        } else {
+          const err = await res.text();
+          return new Response(`Failed to register commands: ${err}`, { status: 500 });
+        }
       }
-      return new Response('Discord Vending Bot is running!', { status: 200 });
+      return new Response('OK', { status: 200 });
     }
 
     const signature = request.headers.get('x-signature-ed25519');
@@ -84,6 +93,28 @@ export default {
             content: `✅ **商品を登録しました！**\n商品名: ${title}\n価格: ${price}円\n在庫内容: ||${stock}||`,
             flags: 64,
           },
+        });
+      }
+
+      // 商品削除 (/delete)
+      if (name === 'delete') {
+        const targetTitle = options.find((o) => o.name === 'title')?.value;
+        const products = await getProducts();
+        const targetEntry = Object.entries(products).find(([_, p]) => p.title === targetTitle);
+
+        if (!targetEntry) {
+          return jsonResponse({
+            type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+            data: { content: `⚠️ 「${targetTitle}」という商品は見つかりませんでした。`, flags: 64 },
+          });
+        }
+
+        delete products[targetEntry[0]];
+        await env.VENDING_KV.put('products', JSON.stringify(products));
+
+        return jsonResponse({
+          type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: { content: `🗑️ **「${targetTitle}」を削除しました！**`, flags: 64 },
         });
       }
 
@@ -146,7 +177,7 @@ export default {
         if (!product) {
           return jsonResponse({
             type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-            data: { content: '⚠️ その商品は見つかりませんでした。', flags: 64 },
+            data: { content: '⚠️ この商品はすでに売り切れました。', flags: 64 },
           });
         }
 
@@ -174,7 +205,7 @@ export default {
         });
       }
 
-      // 管理者が「承認して商品を渡す」ボタンを押した時 -> お客さんのDMへ商品送信
+      // 管理者が「受け取り確認・商品を自動送信」を押した時
       if (customId.startsWith('approve_')) {
         const orderId = customId.replace('approve_', '');
         const orderRaw = await env.VENDING_KV.get(`order_${orderId}`);
@@ -184,6 +215,19 @@ export default {
           return jsonResponse({
             type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
             data: { content: '⚠️ この注文はすでに処理済みか期限切れです。', flags: 64 },
+          });
+        }
+
+        // ★追加：現在の在庫（products）にまだその商品が残っているかチェック
+        const products = await getProducts();
+        if (!products[order.product.id]) {
+          await env.VENDING_KV.delete(`order_${orderId}`);
+          return jsonResponse({
+            type: InteractionResponseType.UPDATE_MESSAGE,
+            data: {
+              content: `⚠️ **エラー：** 「${order.product.title}」はすでに他の注文で売り切れ（削除済み）のため送信できませんでした。`,
+              components: [],
+            },
           });
         }
 
@@ -209,12 +253,17 @@ export default {
           }),
         });
 
+        // ★追加：送信完了後、KVの商品リストから該当商品を削除して保存
+        delete products[order.product.id];
+        await env.VENDING_KV.put('products', JSON.stringify(products));
+
+        // 注文データを削除
         await env.VENDING_KV.delete(`order_${orderId}`);
 
         return jsonResponse({
           type: InteractionResponseType.UPDATE_MESSAGE,
           data: {
-            content: `✅ **承認完了！** <@${order.buyerId}> のDMに「${order.product.title}」を送信しました。`,
+            content: `✅ **承認完了！** <@${order.buyerId}> のDMに「${order.product.title}」を送信し、在庫から自動削除しました。`,
             components: [],
           },
         });
@@ -232,7 +281,7 @@ export default {
         if (!product) {
           return jsonResponse({
             type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-            data: { content: '⚠️ 商品データが見つかりませんでした。', flags: 64 },
+            data: { content: '⚠️ この商品はすでに売り切れました。', flags: 64 },
           });
         }
 

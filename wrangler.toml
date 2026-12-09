@@ -1,3 +1,6 @@
 name = "discord-vending-bot"
 main = "src/index.js"
 compatibility_date = "2024-12-01"
+[[kv_namespaces]]
+binding = "VENDING_KV"
+id = "5f0ae87b83064544b0902d686e9ccf02"

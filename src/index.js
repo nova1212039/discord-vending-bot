@@ -5,10 +5,18 @@ export default {
     if (request.method !== 'POST') {
       const url = new URL(request.url);
       if (url.pathname === '/register') {
+        const appRes = await fetch('https://discord.com/api/v10/oauth2/applications/@me', {
+          headers: { Authorization: `Bot ${env.DISCORD_TOKEN}` },
+        });
+        const appData = await appRes.json();
+        if (!appData.id) {
+          return new Response('Token Error: ' + JSON.stringify(appData), { status: 500 });
+        }
+
         const commands = [
           {
             name: 'add',
-            description: '商品を登録します',
+            description: '商品を登録します（同じ商品名なら在庫を追加します）',
             options: [
               { name: 'title', description: '商品名', type: 3, required: true },
               { name: 'price', description: '価格（円）', type: 4, required: true },
@@ -17,7 +25,11 @@ export default {
           },
           {
             name: 'panel',
-            description: '自販機パネルを設置します',
+            description: '最新の在庫数で自販機パネルを設置します',
+          },
+          {
+            name: 'list',
+            description: '現在登録されている商品と在庫一覧を確認します（自分のみ表示）',
           },
           {
             name: 'delete',
@@ -29,7 +41,7 @@ export default {
         ];
 
         const res = await fetch(
-          `https://discord.com/api/v10/applications/${env.DISCORD_APPLICATION_ID}/commands`,
+          `https://discord.com/api/v10/applications/${appData.id}/commands`,
           {
             method: 'PUT',
             headers: {
@@ -41,7 +53,7 @@ export default {
         );
 
         if (res.ok) {
-          return new Response('Commands registered successfully!', { status: 200 });
+          return new Response('All commands (/add, /panel, /list, /delete) registered successfully!', { status: 200 });
         } else {
           const err = await res.text();
           return new Response(`Failed to register commands: ${err}`, { status: 500 });
@@ -66,31 +78,82 @@ export default {
       return jsonResponse({ type: InteractionResponseType.PONG });
     }
 
-    // KVから商品リストを読み込むヘルパー
+    // KVから商品リストを読み込むヘルパー（旧データ形式にも自動対応）
     const getProducts = async () => {
       const data = await env.VENDING_KV.get('products');
-      return data ? JSON.parse(data) : {};
+      if (!data) return {};
+      const parsed = JSON.parse(data);
+      for (const key of Object.keys(parsed)) {
+        if (!Array.isArray(parsed[key].stocks)) {
+          parsed[key].stocks = parsed[key].stock ? [parsed[key].stock] : [];
+          delete parsed[key].stock;
+        }
+      }
+      return parsed;
     };
 
     // 2. スラッシュコマンド処理
     if (interaction.type === InteractionType.APPLICATION_COMMAND) {
       const { name, options } = interaction.data;
 
-      // 商品登録 (/add)
+      // 商品登録・在庫追加 (/add)
       if (name === 'add') {
-        const title = options.find((o) => o.name === 'title')?.value;
+        const title = options.find((o) => o.name === 'title')?.value.trim();
         const price = options.find((o) => o.name === 'price')?.value;
-        const stock = options.find((o) => o.name === 'stock')?.value;
+        const stockItem = options.find((o) => o.name === 'stock')?.value;
 
         const products = await getProducts();
-        const productId = Date.now().toString(36);
-        products[productId] = { id: productId, title, price, stock };
-        await env.VENDING_KV.put('products', JSON.stringify(products));
+        const existingEntry = Object.entries(products).find(([_, p]) => p.title === title);
+
+        if (existingEntry) {
+          const [existingId, existingProduct] = existingEntry;
+          existingProduct.price = price;
+          existingProduct.stocks.push(stockItem);
+          products[existingId] = existingProduct;
+          await env.VENDING_KV.put('products', JSON.stringify(products));
+
+          return jsonResponse({
+            type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+            data: {
+              content: `✅ **既存商品に在庫を追加しました！**\n商品名: **${title}**\n価格: ${price}円\n現在の残り在庫: **${existingProduct.stocks.length}個**\n追加した内容: ||${stockItem}||`,
+              flags: 64,
+            },
+          });
+        } else {
+          const productId = Date.now().toString(36);
+          products[productId] = { id: productId, title, price, stocks: [stockItem] };
+          await env.VENDING_KV.put('products', JSON.stringify(products));
+
+          return jsonResponse({
+            type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+            data: {
+              content: `✅ **新規商品を登録しました！**\n商品名: **${title}**\n価格: ${price}円\n残り在庫: **1個**\n在庫内容: ||${stockItem}||`,
+              flags: 64,
+            },
+          });
+        }
+      }
+
+      // 在庫一覧確認 (/list)
+      if (name === 'list') {
+        const products = await getProducts();
+        const productList = Object.values(products).filter((p) => p.stocks.length > 0);
+
+        if (productList.length === 0) {
+          return jsonResponse({
+            type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+            data: { content: '📭 現在登録されている在庫はありません。', flags: 64 },
+          });
+        }
+
+        const lines = productList.map(
+          (p, i) => `**${i + 1}. ${p.title}** (${p.price}円) — 残り **${p.stocks.length}個**\n└ 内容: ${p.stocks.map((s) => `||${s}||`).join(' / ')}`
+        );
 
         return jsonResponse({
           type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
           data: {
-            content: `✅ **商品を登録しました！**\n商品名: ${title}\n価格: ${price}円\n在庫内容: ||${stock}||`,
+            content: `📦 **現在の登録商品・在庫一覧**\n\n${lines.join('\n\n')}`,
             flags: 64,
           },
         });
@@ -98,7 +161,7 @@ export default {
 
       // 商品削除 (/delete)
       if (name === 'delete') {
-        const targetTitle = options.find((o) => o.name === 'title')?.value;
+        const targetTitle = options.find((o) => o.name === 'title')?.value.trim();
         const products = await getProducts();
         const targetEntry = Object.entries(products).find(([_, p]) => p.title === targetTitle);
 
@@ -114,27 +177,31 @@ export default {
 
         return jsonResponse({
           type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-          data: { content: `🗑️ **「${targetTitle}」を削除しました！**`, flags: 64 },
+          data: { content: `🗑️ **「${targetTitle}」をリストから完全に削除しました！**`, flags: 64 },
         });
       }
 
       // パネル設置 (/panel)
       if (name === 'panel') {
         const products = await getProducts();
-        const productList = Object.values(products);
+        const availableProducts = Object.values(products).filter((p) => p.stocks.length > 0);
 
-        if (productList.length === 0) {
+        if (availableProducts.length === 0) {
           return jsonResponse({
             type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-            data: { content: '⚠️ 先に `/add` コマンドで商品を登録してください。', flags: 64 },
+            data: { content: '⚠️ 現在販売できる在庫がありません。先に `/add` で商品を登録してください。', flags: 64 },
           });
         }
 
-        const selectOptions = productList.map((p) => ({
-          label: `${p.title} - ${p.price}円`,
+        const selectOptions = availableProducts.slice(0, 25).map((p) => ({
+          label: `${p.title} - ${p.price}円（残り${p.stocks.length}個）`,
           value: p.id,
-          description: `購入手続きへ進む`,
+          description: `PayPayリンクを入力して購入手続きへ進む`,
         }));
+
+        const summaryList = availableProducts
+          .map((p) => `・**${p.title}** ： **${p.price}円**（残り **${p.stocks.length}個**）`)
+          .join('\n');
 
         return jsonResponse({
           type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
@@ -142,7 +209,7 @@ export default {
             embeds: [
               {
                 title: '🛒 自動販売機パネル',
-                description: '下のメニューから購入したい商品を選んでください。\n選択後、PayPayの送金リンク入力画面が開きます。',
+                description: `下のメニューから購入したい商品を選んでください。\n選択後、PayPayの受け取りリンク入力画面が開きます。\n\n**【現在のラインナップ】**\n${summaryList}`,
                 color: 0x00b0f4,
               },
             ],
@@ -153,7 +220,7 @@ export default {
                   {
                     type: 3,
                     custom_id: 'select_product',
-                    placeholder: '商品を選択してください...',
+                    placeholder: '購入する商品を選択してください...',
                     options: selectOptions,
                   },
                 ],
@@ -164,7 +231,7 @@ export default {
       }
     }
 
-    // 3. コンポーネント操作（商品選択・管理者承認ボタン）
+    // 3. コンポーネント操作（商品選択・管理者承認/却下ボタン）
     if (interaction.type === InteractionType.MESSAGE_COMPONENT) {
       const customId = interaction.data.custom_id;
 
@@ -174,10 +241,10 @@ export default {
         const products = await getProducts();
         const product = products[productId];
 
-        if (!product) {
+        if (!product || product.stocks.length === 0) {
           return jsonResponse({
             type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-            data: { content: '⚠️ この商品はすでに売り切れました。', flags: 64 },
+            data: { content: '⚠️ この商品はすでに売り切れました。最新の `/panel` をご確認ください。', flags: 64 },
           });
         }
 
@@ -193,9 +260,9 @@ export default {
                   {
                     type: 4,
                     custom_id: 'paypay_link',
-                    label: 'PayPayの受け取りリンクを貼り付けてください',
+                    label: 'PayPay受け取りリンクURLのみ入力（パスコード不可）',
                     style: 1,
-                    placeholder: 'https://pay.paypay.ne.jp/...',
+                    placeholder: 'https://pay.paypay.ne.jp/xxxxxxxxxxxx',
                     required: true,
                   },
                 ],
@@ -218,18 +285,22 @@ export default {
           });
         }
 
-        // ★追加：現在の在庫（products）にまだその商品が残っているかチェック
         const products = await getProducts();
-        if (!products[order.product.id]) {
+        const currentProduct = products[order.productId];
+
+        if (!currentProduct || currentProduct.stocks.length === 0) {
           await env.VENDING_KV.delete(`order_${orderId}`);
           return jsonResponse({
             type: InteractionResponseType.UPDATE_MESSAGE,
             data: {
-              content: `⚠️ **エラー：** 「${order.product.title}」はすでに他の注文で売り切れ（削除済み）のため送信できませんでした。`,
+              content: `⚠️ **エラー：** 「${order.productTitle}」はすでに他の注文で売り切れのため送信できませんでした。`,
               components: [],
             },
           });
         }
+
+        // 先頭の在庫を1つ取り出す
+        const stockToDeliver = currentProduct.stocks.shift();
 
         // お客さんのDMチャンネルを開いて商品を送信
         const dmRes = await fetch('https://discord.com/api/v10/users/@me/channels', {
@@ -249,12 +320,17 @@ export default {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            content: `🎉 **ご購入ありがとうございます！**\n以下の商品をお届けします。\n\n**商品名:** ${order.product.title}\n**商品データ:**\n\`\`\`\n${order.product.stock}\n\`\`\``,
+            content: `🎉 **ご購入ありがとうございます！**\n以下の商品をお届けします。\n\n**商品名:** ${order.productTitle}\n**商品データ:**\n\`\`\`\n${stockToDeliver}\n\`\`\``,
           }),
         });
 
-        // ★追加：送信完了後、KVの商品リストから該当商品を削除して保存
-        delete products[order.product.id];
+        // 在庫が0になったら商品自体を削除、まだ残っていれば残数を更新
+        const remainingCount = currentProduct.stocks.length;
+        if (remainingCount === 0) {
+          delete products[order.productId];
+        } else {
+          products[order.productId] = currentProduct;
+        }
         await env.VENDING_KV.put('products', JSON.stringify(products));
 
         // 注文データを削除
@@ -263,7 +339,29 @@ export default {
         return jsonResponse({
           type: InteractionResponseType.UPDATE_MESSAGE,
           data: {
-            content: `✅ **承認完了！** <@${order.buyerId}> のDMに「${order.product.title}」を送信し、在庫から自動削除しました。`,
+            content: `✅ **承認完了！** <@${order.buyerId}> のDMに「${order.productTitle}」を送信しました。（残り在庫: **${remainingCount}個**）`,
+            components: [],
+          },
+        });
+      }
+
+      // 管理者が「❌ 却下する」を押した時
+      if (customId.startsWith('reject_')) {
+        const orderId = customId.replace('reject_', '');
+        const orderRaw = await env.VENDING_KV.get(`order_${orderId}`);
+        const order = orderRaw ? JSON.parse(orderRaw) : null;
+
+        if (order) {
+          await env.VENDING_KV.delete(`order_${orderId}`);
+          if (order.linkCode) {
+            await env.VENDING_KV.delete(`used_link_${order.linkCode}`);
+          }
+        }
+
+        return jsonResponse({
+          type: InteractionResponseType.UPDATE_MESSAGE,
+          data: {
+            content: `❌ **注文を却下しました**（商品在庫は減っていません）`,
             components: [],
           },
         });
@@ -278,24 +376,65 @@ export default {
         const products = await getProducts();
         const product = products[productId];
 
-        if (!product) {
+        if (!product || product.stocks.length === 0) {
           return jsonResponse({
             type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
             data: { content: '⚠️ この商品はすでに売り切れました。', flags: 64 },
           });
         }
 
-        const paypayLink = interaction.data.components[0].components[0].value;
+        const rawInput = interaction.data.components[0].components[0].value.trim();
+
+        // 厳密チェック：https://pay.paypay.ne.jp/ の後に8〜30文字の英数字のみ許可
+        const paypayRegex = /^https:\/\/pay\.paypay\.ne\.jp\/([a-zA-Z0-9]{8,30})\/?$/;
+        const match = rawInput.match(paypayRegex);
+
+        if (!match) {
+          return jsonResponse({
+            type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+            data: {
+              content: '❌ **無効なリンクです！**\n`https://pay.paypay.ne.jp/...` から始まる正しいPayPayの受け取りリンクURLのみを入力してください。（パスコード付きや余計な文字が入っていると受け付けられません）',
+              flags: 64,
+            },
+          });
+        }
+
+        const linkCode = match[1];
+        const cleanPaypayLink = `https://pay.paypay.ne.jp/${linkCode}`;
+
+        // 重複チェック：一度提出されたリンクの使い回しをブロック
+        const isAlreadyUsed = await env.VENDING_KV.get(`used_link_${linkCode}`);
+        if (isAlreadyUsed) {
+          return jsonResponse({
+            type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
+            data: {
+              content: '❌ **このPayPayリンクはすでに使用済みです！**\n新しい受け取りリンクを作成してやり直してください。',
+              flags: 64,
+            },
+          });
+        }
+
         const buyerId = interaction.member ? interaction.member.user.id : interaction.user.id;
         const orderId = Date.now().toString(36);
 
+        // 使用済みリンクとしてKVに記録（30日間保持）
+        await env.VENDING_KV.put(`used_link_${linkCode}`, orderId, { expirationTtl: 86400 * 30 });
+
         await env.VENDING_KV.put(
           `order_${orderId}`,
-          JSON.stringify({ orderId, buyerId, product, paypayLink }),
+          JSON.stringify({
+            orderId,
+            buyerId,
+            productId: product.id,
+            productTitle: product.title,
+            productPrice: product.price,
+            paypayLink: cleanPaypayLink,
+            linkCode,
+          }),
           { expirationTtl: 86400 * 7 }
         );
 
-        // 管理者通知チャンネルへ承認ボタン付きメッセージを送信
+        // 管理者通知チャンネルへ承認・却下ボタン付きメッセージを送信
         if (env.ADMIN_CHANNEL_ID) {
           await fetch(`https://discord.com/api/v10/channels/${env.ADMIN_CHANNEL_ID}/messages`, {
             method: 'POST',
@@ -304,7 +443,7 @@ export default {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({
-              content: `💰 **新規購入リクエストが届きました！**\n・購入者: <@${buyerId}>\n・商品: **${product.title}** (${product.price}円)\n・PayPayリンク: ${paypayLink}\n\nリンクから受け取り完了後、下のボタンを押すと自動でお客さんのDMに商品が送られます。`,
+              content: `💰 **新規購入リクエストが届きました！**\n・購入者: <@${buyerId}>\n・商品: **${product.title}** (${product.price}円)\n・PayPayリンク: ${cleanPaypayLink}\n\nリンクから **${product.price}円** の受け取り完了後、承認ボタンを押してください。`,
               components: [
                 {
                   type: 1,
@@ -314,6 +453,12 @@ export default {
                       style: 3,
                       label: '受け取り確認・商品を自動送信',
                       custom_id: `approve_${orderId}`,
+                    },
+                    {
+                      type: 2,
+                      style: 4,
+                      label: '❌ 却下する',
+                      custom_id: `reject_${orderId}`,
                     },
                   ],
                 },
@@ -325,7 +470,7 @@ export default {
         return jsonResponse({
           type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
           data: {
-            content: '📩 **PayPayリンクを受け付けました！**\n管理者が受け取りを確認次第、あなたのDMに商品が自動送信されます。しばらくお待ちください。',
+            content: '📩 **PayPayリンクを受け付けました！**\n管理者が金額と受け取りを確認次第、あなたのDMに商品が自動送信されます。しばらくお待ちください。',
             flags: 64,
           },
         });

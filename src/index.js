@@ -7,6 +7,41 @@ const pendingOrders = new Map();
 export default {
   async fetch(request, env) {
     if (request.method !== 'POST') {
+      const url = new URL(request.url);
+      if (url.pathname === '/register') {
+        const appRes = await fetch('https://discord.com/api/v10/oauth2/applications/@me', {
+          headers: { Authorization: `Bot ${env.DISCORD_TOKEN}` },
+        });
+        const appData = await appRes.json();
+        if (!appData.id) {
+          return new Response('Token Error: ' + JSON.stringify(appData), { status: 400 });
+        }
+        const commands = [
+          {
+            name: 'add',
+            description: '商品を登録します',
+            options: [
+              { name: 'name', description: '商品名', type: 3, required: true },
+              { name: 'price', description: '価格（円）', type: 4, required: true },
+              { name: 'stock', description: '在庫数', type: 4, required: true },
+            ],
+          },
+          {
+            name: 'panel',
+            description: '自販機パネルを設置します',
+          },
+        ];
+        const regRes = await fetch(`https://discord.com/api/v10/applications/${appData.id}/commands`, {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bot ${env.DISCORD_TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(commands),
+        });
+        const regData = await regRes.json();
+        return new Response('Registered: ' + JSON.stringify(regData), { status: 200 });
+      }
       return new Response('Discord Vending Bot is running!', { status: 200 });
     }
 

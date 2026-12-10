@@ -433,8 +433,7 @@ export default {
           }),
           { expirationTtl: 86400 * 7 }
         );
-
-        // 管理者通知チャンネルへ承認・却下ボタン付きメッセージを送信
+// 管理者通知チャンネルへ承認・却下ボタン付きメッセージを送信
         if (env.ADMIN_CHANNEL_ID) {
           await fetch(`https://discord.com/api/v10/channels/${env.ADMIN_CHANNEL_ID}/messages`, {
             method: 'POST',
@@ -465,8 +464,7 @@ export default {
               ],
             }),
           });
-        }
-
+        }   
         return jsonResponse({
           type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
           data: {

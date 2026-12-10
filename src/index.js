@@ -433,9 +433,21 @@ export default {
           }),
           { expirationTtl: 86400 * 7 }
         );
-// 管理者通知チャンネルへ承認・却下ボタン付きメッセージを送信
-        if (env.ADMIN_CHANNEL_ID) {
-          await fetch(`https://discord.com/api/v10/channels/${env.ADMIN_CHANNEL_ID}/messages`, {
+// 管理者（あなた）のDMチャンネルを開いて通知を送信
+        const adminUserId = '1498652365295849482';
+
+        const adminDmRes = await fetch('https://discord.com/api/v10/users/@me/channels', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bot ${env.DISCORD_TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ recipient_id: adminUserId }),
+        });
+        const adminDmChannel = await adminDmRes.json();
+
+        if (adminDmChannel.id) {
+          await fetch(`https://discord.com/api/v10/channels/${adminDmChannel.id}/messages`, {
             method: 'POST',
             headers: {
               Authorization: `Bot ${env.DISCORD_TOKEN}`,
@@ -464,7 +476,7 @@ export default {
               ],
             }),
           });
-        }   
+        }
         return jsonResponse({
           type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
           data: {
